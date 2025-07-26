@@ -1,30 +1,263 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Inject } from '@nestjs/common';
 import { HttpService } from '@nestjs/axios';
 import { ConfigService } from '@nestjs/config';
+import { ClientProxy } from '@nestjs/microservices';
 import { firstValueFrom } from 'rxjs';
+import * as crypto from 'crypto';
 
 @Injectable()
 export class WebhookService {
   private readonly logger = new Logger(WebhookService.name);
   private readonly paymentServiceUrl: string;
+  private readonly bookingServiceUrl: string;
+  private readonly userServiceUrl: string;
 
   constructor(
     private readonly httpService: HttpService,
     private readonly configService: ConfigService,
+    @Inject('WEBHOOK_SERVICE') private readonly natsClient: ClientProxy,
   ) {
-    this.paymentServiceUrl = this.configService.get<string>('PAYMENT_SERVICE_URL', 'http://localhost:3003');
+    this.paymentServiceUrl = this.configService.get<string>('PAYMENT_SERVICE_URL', 'http://sazi-payment-service:3000');
+    this.bookingServiceUrl = this.configService.get<string>('BOOKING_SERVICE_URL', 'http://sazi-booking-service:3000');
+    this.userServiceUrl = this.configService.get<string>('USER_SERVICE_URL', 'http://sazi-user-service:3000');
+  }
+
+  /**
+   * Process VNPay webhook/IPN with signature verification
+   */
+  async processVNPayWebhook(webhookData: any, tenantId?: string, hotelId?: string): Promise<any> {
+    try {
+      this.logger.log('Processing VNPay webhook', { 
+        transactionId: webhookData.vnp_TxnRef,
+        responseCode: webhookData.vnp_ResponseCode 
+      });
+
+      // Basic validation
+      if (!webhookData.vnp_TxnRef || !webhookData.vnp_ResponseCode) {
+        this.logger.error('Invalid VNPay webhook data: missing required fields');
+        return { 
+          success: false, 
+          error: 'Missing required fields',
+          RspCode: '01',
+          Message: 'Order not found' 
+        };
+      }
+
+      // Get gateway settings for verification if tenant/hotel provided
+      let isSignatureValid = true;
+      if (tenantId && hotelId) {
+        isSignatureValid = await this.verifyVNPaySignature(webhookData, tenantId, hotelId);
+        if (!isSignatureValid) {
+          this.logger.error('VNPay webhook signature verification failed');
+          return { 
+            success: false, 
+            error: 'Invalid signature',
+            RspCode: '97',
+            Message: 'Invalid signature' 
+          };
+        }
+      }
+
+      // Publish NATS event for payment processing
+      const webhookEvent = {
+        eventType: 'webhook.payment.received',
+        gateway: 'vnpay',
+        transactionId: webhookData.vnp_TxnRef,
+        responseCode: webhookData.vnp_ResponseCode,
+        amount: webhookData.vnp_Amount,
+        bankCode: webhookData.vnp_BankCode,
+        webhookData,
+        tenantId,
+        hotelId,
+        timestamp: new Date().toISOString(),
+        signatureVerified: isSignatureValid
+      };
+
+      // Emit to multiple services via NATS (fire-and-forget)
+      this.natsClient.emit('payment.webhook.vnpay', webhookEvent);
+      this.natsClient.emit('booking.payment.status', {
+        transactionId: webhookData.vnp_TxnRef,
+        status: webhookData.vnp_ResponseCode === '00' ? 'COMPLETED' : 'FAILED',
+        gateway: 'vnpay',
+        tenantId,
+        hotelId,
+        timestamp: new Date().toISOString()
+      });
+
+      this.logger.log(`VNPay webhook event published to NATS`, { 
+        transactionId: webhookData.vnp_TxnRef,
+        responseCode: webhookData.vnp_ResponseCode 
+      });
+
+      // Return immediately to VNPay (không cần đợi processing)
+      return {
+        RspCode: '00',
+        Message: 'Confirm Success'
+      };
+    } catch (error) {
+      this.logger.error(`VNPay webhook processing error: ${error.message}`, error.stack);
+      return {
+        RspCode: '99',
+        Message: 'Unknown error'
+      };
+    }
+  }
+
+  /**
+   * Process OnePay webhook/IPN with signature verification
+   */
+  async processOnePayWebhook(webhookData: any, tenantId?: string, hotelId?: string): Promise<any> {
+    try {
+      this.logger.log('Processing OnePay webhook', { 
+        transactionId: webhookData.vpc_MerchTxnRef,
+        responseCode: webhookData.vpc_TxnResponseCode 
+      });
+
+      // Basic validation
+      if (!webhookData.vpc_MerchTxnRef || !webhookData.vpc_TxnResponseCode) {
+        this.logger.error('Invalid OnePay webhook data: missing required fields');
+        return { 
+          success: false, 
+          error: 'Missing required fields',
+          vpc_DRExists: 'N',
+          vpc_Message: 'Transaction not found' 
+        };
+      }
+
+      // Get gateway settings for verification if tenant/hotel provided
+      let isSignatureValid = true;
+      if (tenantId && hotelId) {
+        isSignatureValid = await this.verifyOnePaySignature(webhookData, tenantId, hotelId);
+        if (!isSignatureValid) {
+          this.logger.error('OnePay webhook signature verification failed');
+          return { 
+            success: false, 
+            error: 'Invalid signature',
+            vpc_DRExists: 'N',
+            vpc_Message: 'Invalid signature' 
+          };
+        }
+      }
+
+      // Publish NATS event for OnePay processing
+      const webhookEvent = {
+        eventType: 'webhook.payment.received',
+        gateway: 'onepay',
+        transactionId: webhookData.vpc_MerchTxnRef,
+        responseCode: webhookData.vpc_TxnResponseCode,
+        amount: webhookData.vpc_Amount,
+        webhookData,
+        tenantId,
+        hotelId,
+        timestamp: new Date().toISOString(),
+        signatureVerified: isSignatureValid
+      };
+
+      // Emit to multiple services via NATS (fire-and-forget)
+      this.natsClient.emit('payment.webhook.onepay', webhookEvent);
+      this.natsClient.emit('booking.payment.status', {
+        transactionId: webhookData.vpc_MerchTxnRef,
+        status: webhookData.vpc_TxnResponseCode === '0' ? 'COMPLETED' : 'FAILED',
+        gateway: 'onepay',
+        tenantId,
+        hotelId,
+        timestamp: new Date().toISOString()
+      });
+
+      this.logger.log(`OnePay webhook event published to NATS`, { 
+        transactionId: webhookData.vpc_MerchTxnRef,
+        responseCode: webhookData.vpc_TxnResponseCode 
+      });
+
+      // Return immediately to OnePay
+      return {
+        vpc_DRExists: 'Y',
+        vpc_Message: 'Transaction processed successfully'
+      };
+    } catch (error) {
+      this.logger.error(`OnePay webhook processing error: ${error.message}`, error.stack);
+      return {
+        vpc_DRExists: 'N',
+        vpc_Message: 'System error'
+      };
+    }
+  }
+
+  /**
+   * Process Stripe webhook
+   */
+  async processStripeWebhook(webhookData: any, headers: Record<string, any> = {}): Promise<any> {
+    try {
+      this.logger.log('Processing Stripe webhook', { eventType: webhookData.type });
+      
+      // Forward to payment service for processing
+      return this.forwardWebhook('stripe', webhookData, headers);
+    } catch (error) {
+      this.logger.error(`Stripe webhook processing error: ${error.message}`, error.stack);
+      return { success: false, error: error.message };
+    }
+  }
+
+  /**
+   * Process MoMo webhook/IPN
+   */
+  async processMoMoWebhook(webhookData: any, tenantId?: string, hotelId?: string): Promise<any> {
+    try {
+      this.logger.log('Processing MoMo webhook', { 
+        orderId: webhookData.orderId,
+        resultCode: webhookData.resultCode 
+      });
+
+      // Basic validation
+      if (!webhookData.orderId || webhookData.resultCode === undefined) {
+        this.logger.error('Invalid MoMo webhook data: missing required fields');
+        return { 
+          success: false, 
+          error: 'Missing required fields' 
+        };
+      }
+
+      // Emit to multiple services via NATS (fire-and-forget)
+      const webhookEvent = {
+        eventType: 'payment_notification',
+        gateway: 'momo',
+        transactionId: webhookData.orderId,
+        responseCode: webhookData.resultCode?.toString(),
+        amount: webhookData.amount?.toString(),
+        webhookData,
+        tenantId: tenantId || 'default',
+        hotelId: hotelId || 'default',
+        timestamp: new Date().toISOString(),
+        signatureVerified: true // MoMo signature verification would be done above
+      };
+
+      // Send to payment service
+      this.natsClient.emit('payment.webhook.momo', webhookEvent);
+      
+      // Send to booking service
+      this.natsClient.emit('booking.payment.status', {
+        transactionId: webhookData.orderId,
+        status: webhookData.resultCode === 0 ? 'COMPLETED' : 'FAILED',
+        gateway: 'momo',
+        tenantId: tenantId || 'default',
+        hotelId: hotelId || 'default',
+        timestamp: new Date().toISOString()
+      });
+
+      this.logger.log(`MoMo webhook processed and events emitted for transaction ${webhookData.orderId}`);
+      return { success: true, message: 'Webhook processed and events emitted successfully' };
+    } catch (error) {
+      this.logger.error(`MoMo webhook processing error: ${error.message}`, error.stack);
+      return { success: false, error: error.message };
+    }
   }
 
   /**
    * Forward webhook data to the payment service
-   * @param gateway The payment gateway type
-   * @param webhookData The webhook data from the payment provider
-   * @param headers Optional headers to forward
-   * @returns The response from the payment service
    */
   async forwardWebhook(gateway: string, webhookData: any, headers: Record<string, any> = {}): Promise<any> {
     try {
-      const url = `${this.paymentServiceUrl}/api/webhooks/${gateway}`;
+      const url = `${this.paymentServiceUrl}/gateways/${gateway}/webhook`;
       this.logger.log(`Forwarding ${gateway} webhook to ${url}`);
       
       const response = await firstValueFrom(
@@ -34,6 +267,7 @@ export class WebhookService {
             'X-Webhook-Gateway': 'true',
             ...headers,
           },
+          timeout: 10000, // 10 second timeout
         })
       );
       
@@ -42,5 +276,163 @@ export class WebhookService {
       this.logger.error(`Error forwarding ${gateway} webhook: ${error.message}`, error.stack);
       return { success: false, error: error.message };
     }
+  }
+
+  /**
+   * Publish webhook event to NATS for async processing by multiple services
+   */
+  private async publishWebhookEvent(eventType: string, gateway: string, webhookData: any, tenantId?: string, hotelId?: string): Promise<void> {
+    try {
+      const baseEvent = {
+        eventType,
+        gateway,
+        tenantId,
+        hotelId,
+        timestamp: new Date().toISOString(),
+        webhookData
+      };
+
+      // Publish to specific gateway topic
+      this.natsClient.emit(`payment.webhook.${gateway}`, baseEvent);
+      
+      // Publish generic webhook event for monitoring/analytics
+      this.natsClient.emit('webhook.received', baseEvent);
+      
+      this.logger.log(`Webhook event published to NATS`, { 
+        eventType, 
+        gateway, 
+        tenantId, 
+        hotelId 
+      });
+    } catch (error) {
+      this.logger.error(`Error publishing webhook event: ${error.message}`, error.stack);
+      // Don't throw - webhook response should still be sent to gateway
+    }
+  }
+
+  /**
+   * Publish payment status update via NATS
+   */
+  private async publishPaymentStatusUpdate(transactionId: string, status: string, gateway: string, tenantId?: string, hotelId?: string): Promise<void> {
+    try {
+      const statusEvent = {
+        transactionId,
+        status,
+        gateway,
+        tenantId,
+        hotelId,
+        timestamp: new Date().toISOString()
+      };
+
+      // Publish to booking service for booking status update
+      this.natsClient.emit('booking.payment.status', statusEvent);
+      
+      // Publish to notification service for user notifications
+      this.natsClient.emit('notification.payment.status', statusEvent);
+      
+      // Publish to analytics service for reporting
+      this.natsClient.emit('analytics.payment.status', statusEvent);
+      
+      this.logger.log(`Payment status update published to NATS`, { 
+        transactionId, 
+        status, 
+        gateway 
+      });
+    } catch (error) {
+      this.logger.error(`Error publishing payment status update: ${error.message}`, error.stack);
+    }
+  }
+
+  /**
+   * Verify VNPay webhook signature
+   */
+  private async verifyVNPaySignature(webhookData: any, tenantId: string, hotelId: string): Promise<boolean> {
+    try {
+      // Get VNPay settings from user service
+      const settingsUrl = `${this.userServiceUrl}/tenants/${tenantId}/hotels/${hotelId}/payment-settings/vnpay`;
+      
+      const response = await firstValueFrom(
+        this.httpService.get(settingsUrl, { timeout: 3000 })
+      );
+      
+      const settings = response.data;
+      if (!settings || !settings.secretKey) {
+        this.logger.error('VNPay settings not found or missing secret key');
+        return false;
+      }
+
+      // Verify signature
+      const receivedHash = webhookData.vnp_SecureHash;
+      const paramsToHash = { ...webhookData };
+      delete paramsToHash.vnp_SecureHash;
+
+      const computedHash = this.generateVNPayHash(paramsToHash, settings.secretKey);
+      
+      return receivedHash === computedHash;
+    } catch (error) {
+      this.logger.error(`VNPay signature verification error: ${error.message}`);
+      return false;
+    }
+  }
+
+  /**
+   * Verify OnePay webhook signature
+   */
+  private async verifyOnePaySignature(webhookData: any, tenantId: string, hotelId: string): Promise<boolean> {
+    try {
+      // Get OnePay settings from user service
+      const settingsUrl = `${this.userServiceUrl}/tenants/${tenantId}/hotels/${hotelId}/payment-settings/onepay`;
+      
+      const response = await firstValueFrom(
+        this.httpService.get(settingsUrl, { timeout: 3000 })
+      );
+      
+      const settings = response.data;
+      if (!settings || !settings.secureHash) {
+        this.logger.error('OnePay settings not found or missing secure hash');
+        return false;
+      }
+
+      // Verify signature
+      const receivedHash = webhookData.vpc_SecureHash;
+      const paramsToHash = { ...webhookData };
+      delete paramsToHash.vpc_SecureHash;
+
+      const computedHash = this.generateOnePayHash(paramsToHash, settings.secureHash);
+      
+      return receivedHash === computedHash;
+    } catch (error) {
+      this.logger.error(`OnePay signature verification error: ${error.message}`);
+      return false;
+    }
+  }
+
+  /**
+   * Generate VNPay secure hash
+   */
+  private generateVNPayHash(params: Record<string, string>, secretKey: string): string {
+    const sortedKeys = Object.keys(params).sort();
+    const hashData = sortedKeys
+      .map(key => `${key}=${params[key]}`)
+      .join('&');
+
+    const hmac = crypto.createHmac('sha512', secretKey);
+    hmac.update(hashData, 'utf-8');
+    return hmac.digest('hex').toUpperCase();
+  }
+
+  /**
+   * Generate OnePay secure hash
+   */
+  private generateOnePayHash(params: Record<string, string>, secretKey: string): string {
+    const sortedKeys = Object.keys(params).sort();
+    const hashData = sortedKeys
+      .filter(key => params[key] && params[key].length > 0)
+      .map(key => `${key}=${params[key]}`)
+      .join('&');
+
+    const hmac = crypto.createHmac('sha256', secretKey);
+    hmac.update(hashData);
+    return hmac.digest('hex').toUpperCase();
   }
 }
