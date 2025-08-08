@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { ClientsModule, Transport } from '@nestjs/microservices';
 import { WebhookController } from './webhook.controller';
 import { WebhookService } from './webhook.service';
+import { WebhookUrlService } from './webhook-url.service';
 import { HttpModule } from '@nestjs/axios';
 
 @Module({
@@ -20,6 +21,7 @@ import { HttpModule } from '@nestjs/axios';
     ]),
   ],
   controllers: [WebhookController],
-  providers: [WebhookService],
+  providers: [WebhookService, WebhookUrlService],
+  exports: [WebhookService, WebhookUrlService],
 })
 export class WebhookModule {}

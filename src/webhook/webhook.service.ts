@@ -184,14 +184,55 @@ export class WebhookService {
   }
 
   /**
-   * Process Stripe webhook
+   * Process Stripe webhook with enhanced security
    */
   async processStripeWebhook(webhookData: any, headers: Record<string, any> = {}): Promise<any> {
     try {
-      this.logger.log('Processing Stripe webhook', { eventType: webhookData.type });
+      const { tenantId, hotelId, signature } = headers;
+      this.logger.log('Processing Stripe webhook', { 
+        eventType: webhookData.type,
+        tenantId: tenantId || 'unknown',
+        hotelId: hotelId || 'unknown'
+      });
+
+      // Enhanced signature verification if tenant/hotel context provided
+      if (tenantId && hotelId && signature) {
+        const isSignatureValid = await this.verifyStripeSignature(webhookData, signature, tenantId, hotelId);
+        if (!isSignatureValid) {
+          this.logger.error('Stripe webhook signature verification failed', { tenantId, hotelId });
+          return { success: false, error: 'Invalid webhook signature' };
+        }
+        this.logger.log('Stripe webhook signature verified successfully', { tenantId, hotelId });
+      }
+
+      // Publish NATS event for Stripe processing with tenant/hotel context
+      const webhookEvent = {
+        eventType: 'webhook.payment.received',
+        gateway: 'stripe',
+        stripeEventType: webhookData.type,
+        stripeEventId: webhookData.id,
+        webhookData,
+        tenantId,
+        hotelId,
+        timestamp: new Date().toISOString(),
+        signatureVerified: !!(tenantId && hotelId && signature)
+      };
+
+      // Emit to payment service via NATS
+      this.natsClient.emit('payment.webhook.stripe', webhookEvent);
       
-      // Forward to payment service for processing
-      return this.forwardWebhook('stripe', webhookData, headers);
+      // Emit generic webhook event for monitoring
+      this.natsClient.emit('webhook.received', webhookEvent);
+
+      this.logger.log(`Stripe webhook event published to NATS`, { 
+        eventType: webhookData.type,
+        eventId: webhookData.id,
+        tenantId,
+        hotelId
+      });
+
+      // Return success immediately to Stripe
+      return { success: true, message: 'Webhook processed successfully' };
     } catch (error) {
       this.logger.error(`Stripe webhook processing error: ${error.message}`, error.stack);
       return { success: false, error: error.message };
@@ -344,6 +385,67 @@ export class WebhookService {
   }
 
   /**
+   * Verify Stripe webhook signature
+   */
+  private async verifyStripeSignature(webhookData: any, signature: string, tenantId: string, hotelId: string): Promise<boolean> {
+    try {
+      // Get Stripe settings from payment service
+      const settingsUrl = `${this.paymentServiceUrl}/settings?tenantId=${tenantId}&hotelId=${hotelId}`;
+      
+      const response = await firstValueFrom(
+        this.httpService.get(settingsUrl, { timeout: 3000 })
+      );
+      
+      const settings = response.data?.find((s: any) => s.gatewayType === 'stripe');
+      if (!settings || !settings.secretKey) {
+        this.logger.error('Stripe settings not found or missing secret key', { tenantId, hotelId });
+        return false;
+      }
+
+      // Parse Stripe signature header (format: t=timestamp,v1=signature)
+      const elements = signature.split(',');
+      const signatureElements: { [key: string]: string } = {};
+      
+      elements.forEach(element => {
+        const [key, value] = element.split('=');
+        if (key && value) {
+          signatureElements[key] = value;
+        }
+      });
+
+      const timestamp = signatureElements.t;
+      const v1Signature = signatureElements.v1;
+
+      if (!timestamp || !v1Signature) {
+        this.logger.error('Invalid Stripe signature format', { signature });
+        return false;
+      }
+
+      // Check timestamp tolerance (5 minutes)
+      const currentTime = Math.floor(Date.now() / 1000);
+      const webhookTime = parseInt(timestamp, 10);
+      
+      if (Math.abs(currentTime - webhookTime) > 300) {
+        this.logger.error('Stripe webhook timestamp too old', { webhookTime, currentTime });
+        return false;
+      }
+
+      // Compute expected signature
+      const payload = `${timestamp}.${JSON.stringify(webhookData)}`;
+      const expectedSignature = crypto
+        .createHmac('sha256', settings.secretKey)
+        .update(payload, 'utf8')
+        .digest('hex');
+
+      // Use timing-safe comparison
+      return this.timingSafeEqual(v1Signature, expectedSignature);
+    } catch (error) {
+      this.logger.error(`Stripe signature verification error: ${error.message}`, { tenantId, hotelId });
+      return false;
+    }
+  }
+
+  /**
    * Verify VNPay webhook signature
    */
   private async verifyVNPaySignature(webhookData: any, tenantId: string, hotelId: string): Promise<boolean> {
@@ -434,5 +536,28 @@ export class WebhookService {
     const hmac = crypto.createHmac('sha256', secretKey);
     hmac.update(hashData);
     return hmac.digest('hex').toUpperCase();
+  }
+
+  /**
+   * Timing-safe string comparison to prevent timing attacks
+   */
+  private timingSafeEqual(a: string, b: string): boolean {
+    if (a.length !== b.length) {
+      return false;
+    }
+
+    const bufferA = Buffer.from(a, 'hex');
+    const bufferB = Buffer.from(b, 'hex');
+    
+    if (bufferA.length !== bufferB.length) {
+      return false;
+    }
+
+    let result = 0;
+    for (let i = 0; i < bufferA.length; i++) {
+      result |= bufferA[i] ^ bufferB[i];
+    }
+
+    return result === 0;
   }
 }
