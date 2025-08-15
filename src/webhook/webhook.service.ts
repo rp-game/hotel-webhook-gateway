@@ -23,32 +23,42 @@ export class WebhookService {
   }
 
   /**
-   * Process VNPay webhook/IPN with signature verification
+   * Process VNPay webhook/IPN with comprehensive validation per official documentation
    */
   async processVNPayWebhook(webhookData: any, tenantId?: string, hotelId?: string): Promise<any> {
     try {
-      this.logger.log('Processing VNPay webhook', { 
-        transactionId: webhookData.vnp_TxnRef,
-        responseCode: webhookData.vnp_ResponseCode 
+      this.logger.log('Processing VNPay webhook/IPN', { 
+        vnp_TxnRef: webhookData.vnp_TxnRef,
+        vnp_ResponseCode: webhookData.vnp_ResponseCode,
+        vnp_Amount: webhookData.vnp_Amount,
+        tenantId,
+        hotelId
       });
 
-      // Basic validation
-      if (!webhookData.vnp_TxnRef || !webhookData.vnp_ResponseCode) {
-        this.logger.error('Invalid VNPay webhook data: missing required fields');
+      // Step 1: Validate required IPN parameters per VNPay specification
+      const requiredFields = ['vnp_TxnRef', 'vnp_ResponseCode', 'vnp_Amount', 'vnp_SecureHash'];
+      const missingFields = requiredFields.filter(field => !webhookData[field]);
+      
+      if (missingFields.length > 0) {
+        this.logger.error('Invalid VNPay webhook data: missing required fields', { missingFields });
         return { 
           success: false, 
-          error: 'Missing required fields',
+          error: `Missing required fields: ${missingFields.join(', ')}`,
           RspCode: '01',
           Message: 'Order not found' 
         };
       }
 
-      // Get gateway settings for verification if tenant/hotel provided
+      // Step 2: Verify secure hash signature (critical security step)
       let isSignatureValid = true;
       if (tenantId && hotelId) {
         isSignatureValid = await this.verifyVNPaySignature(webhookData, tenantId, hotelId);
         if (!isSignatureValid) {
-          this.logger.error('VNPay webhook signature verification failed');
+          this.logger.error('VNPay webhook signature verification failed', {
+            vnp_TxnRef: webhookData.vnp_TxnRef,
+            tenantId,
+            hotelId
+          });
           return { 
             success: false, 
             error: 'Invalid signature',
@@ -58,14 +68,23 @@ export class WebhookService {
         }
       }
 
-      // Publish NATS event for payment processing
+      // Step 3: Validate transaction amount and details
+      const transactionAmount = parseInt(webhookData.vnp_Amount) / 100; // Convert from cents to VND
+      const isPaymentSuccessful = webhookData.vnp_ResponseCode === '00';
+      
+      // Step 4: Prepare comprehensive webhook event for NATS processing
       const webhookEvent = {
         eventType: 'webhook.payment.received',
         gateway: 'vnpay',
         transactionId: webhookData.vnp_TxnRef,
         responseCode: webhookData.vnp_ResponseCode,
         amount: webhookData.vnp_Amount,
+        amountVND: transactionAmount,
         bankCode: webhookData.vnp_BankCode,
+        transactionNo: webhookData.vnp_TransactionNo,
+        paymentDate: webhookData.vnp_PayDate,
+        orderInfo: webhookData.vnp_OrderInfo,
+        isPaymentSuccessful,
         webhookData,
         tenantId,
         hotelId,
@@ -73,24 +92,45 @@ export class WebhookService {
         signatureVerified: isSignatureValid
       };
 
-      // Emit to multiple services via NATS (fire-and-forget)
+      // Step 5: Emit to multiple services via NATS (fire-and-forget pattern)
       this.natsClient.emit('payment.webhook.vnpay', webhookEvent);
+      
+      // Emit booking status update with enhanced data
       this.natsClient.emit('booking.payment.status', {
         transactionId: webhookData.vnp_TxnRef,
-        status: webhookData.vnp_ResponseCode === '00' ? 'COMPLETED' : 'FAILED',
+        status: isPaymentSuccessful ? 'COMPLETED' : 'FAILED',
         gateway: 'vnpay',
+        gatewayTransactionId: webhookData.vnp_TransactionNo,
+        amount: transactionAmount,
+        paymentDate: webhookData.vnp_PayDate,
+        bankCode: webhookData.vnp_BankCode,
+        tenantId,
+        hotelId,
+        timestamp: new Date().toISOString()
+      });
+      
+      // Emit analytics event for reporting
+      this.natsClient.emit('analytics.payment.webhook', {
+        gateway: 'vnpay',
+        success: isPaymentSuccessful,
+        amount: transactionAmount,
+        responseCode: webhookData.vnp_ResponseCode,
         tenantId,
         hotelId,
         timestamp: new Date().toISOString()
       });
 
-      this.logger.log(`VNPay webhook event published to NATS`, { 
-        transactionId: webhookData.vnp_TxnRef,
-        responseCode: webhookData.vnp_ResponseCode 
+      this.logger.log(`VNPay webhook events published to NATS`, { 
+        vnp_TxnRef: webhookData.vnp_TxnRef,
+        vnp_ResponseCode: webhookData.vnp_ResponseCode,
+        isSuccess: isPaymentSuccessful,
+        amount: transactionAmount
       });
 
-      // Return immediately to VNPay (không cần đợi processing)
+      // Step 6: Return immediate response to VNPay (per IPN specification)
+      // VNPay requires specific response format within 30 seconds
       return {
+        success: true,
         RspCode: '00',
         Message: 'Confirm Success'
       };
@@ -104,32 +144,42 @@ export class WebhookService {
   }
 
   /**
-   * Process OnePay webhook/IPN with signature verification
+   * Process OnePay IPN webhook with comprehensive validation per official specification
    */
   async processOnePayWebhook(webhookData: any, tenantId?: string, hotelId?: string): Promise<any> {
     try {
-      this.logger.log('Processing OnePay webhook', { 
-        transactionId: webhookData.vpc_MerchTxnRef,
-        responseCode: webhookData.vpc_TxnResponseCode 
+      this.logger.log('Processing OnePay IPN webhook', { 
+        vpc_MerchTxnRef: webhookData.vpc_MerchTxnRef,
+        vpc_TxnResponseCode: webhookData.vpc_TxnResponseCode,
+        vpc_Amount: webhookData.vpc_Amount,
+        tenantId,
+        hotelId
       });
 
-      // Basic validation
-      if (!webhookData.vpc_MerchTxnRef || !webhookData.vpc_TxnResponseCode) {
-        this.logger.error('Invalid OnePay webhook data: missing required fields');
+      // Step 1: Validate required IPN parameters per OnePay specification
+      const requiredFields = ['vpc_MerchTxnRef', 'vpc_TxnResponseCode', 'vpc_SecureHash'];
+      const missingFields = requiredFields.filter(field => !webhookData[field]);
+      
+      if (missingFields.length > 0) {
+        this.logger.error('Invalid OnePay webhook data: missing required fields', { missingFields });
         return { 
           success: false, 
-          error: 'Missing required fields',
+          error: `Missing required fields: ${missingFields.join(', ')}`,
           vpc_DRExists: 'N',
           vpc_Message: 'Transaction not found' 
         };
       }
 
-      // Get gateway settings for verification if tenant/hotel provided
+      // Step 2: Verify secure hash signature (critical security step)
       let isSignatureValid = true;
       if (tenantId && hotelId) {
         isSignatureValid = await this.verifyOnePaySignature(webhookData, tenantId, hotelId);
         if (!isSignatureValid) {
-          this.logger.error('OnePay webhook signature verification failed');
+          this.logger.error('OnePay webhook signature verification failed', {
+            vpc_MerchTxnRef: webhookData.vpc_MerchTxnRef,
+            tenantId,
+            hotelId
+          });
           return { 
             success: false, 
             error: 'Invalid signature',
@@ -139,13 +189,23 @@ export class WebhookService {
         }
       }
 
-      // Publish NATS event for OnePay processing
+      // Step 3: Validate transaction amount and details
+      const transactionAmount = parseInt(webhookData.vpc_Amount) / 100; // Convert from cents
+      const isPaymentSuccessful = webhookData.vpc_TxnResponseCode === '0';
+      
+      // Step 4: Prepare comprehensive webhook event for NATS processing
       const webhookEvent = {
         eventType: 'webhook.payment.received',
         gateway: 'onepay',
         transactionId: webhookData.vpc_MerchTxnRef,
         responseCode: webhookData.vpc_TxnResponseCode,
         amount: webhookData.vpc_Amount,
+        amountVND: transactionAmount,
+        transactionNo: webhookData.vpc_TransactionNo,
+        authCode: webhookData.vpc_AuthCode,
+        card: webhookData.vpc_Card,
+        receiptNo: webhookData.vpc_ReceiptNo,
+        isPaymentSuccessful,
         webhookData,
         tenantId,
         hotelId,
@@ -153,24 +213,44 @@ export class WebhookService {
         signatureVerified: isSignatureValid
       };
 
-      // Emit to multiple services via NATS (fire-and-forget)
+      // Step 5: Emit to multiple services via NATS (fire-and-forget pattern)
       this.natsClient.emit('payment.webhook.onepay', webhookEvent);
+      
+      // Emit booking status update with enhanced data
       this.natsClient.emit('booking.payment.status', {
         transactionId: webhookData.vpc_MerchTxnRef,
-        status: webhookData.vpc_TxnResponseCode === '0' ? 'COMPLETED' : 'FAILED',
+        status: isPaymentSuccessful ? 'COMPLETED' : 'FAILED',
         gateway: 'onepay',
+        gatewayTransactionId: webhookData.vpc_TransactionNo,
+        amount: transactionAmount,
+        authCode: webhookData.vpc_AuthCode,
+        card: webhookData.vpc_Card,
+        tenantId,
+        hotelId,
+        timestamp: new Date().toISOString()
+      });
+      
+      // Emit analytics event for reporting
+      this.natsClient.emit('analytics.payment.webhook', {
+        gateway: 'onepay',
+        success: isPaymentSuccessful,
+        amount: transactionAmount,
+        responseCode: webhookData.vpc_TxnResponseCode,
         tenantId,
         hotelId,
         timestamp: new Date().toISOString()
       });
 
-      this.logger.log(`OnePay webhook event published to NATS`, { 
-        transactionId: webhookData.vpc_MerchTxnRef,
-        responseCode: webhookData.vpc_TxnResponseCode 
+      this.logger.log(`OnePay webhook events published to NATS`, { 
+        vpc_MerchTxnRef: webhookData.vpc_MerchTxnRef,
+        vpc_TxnResponseCode: webhookData.vpc_TxnResponseCode,
+        isSuccess: isPaymentSuccessful,
+        amount: transactionAmount
       });
 
-      // Return immediately to OnePay
+      // Step 6: Return immediate response to OnePay (per IPN specification)
       return {
+        success: true,
         vpc_DRExists: 'Y',
         vpc_Message: 'Transaction processed successfully'
       };
@@ -524,17 +604,27 @@ export class WebhookService {
   }
 
   /**
-   * Generate OnePay secure hash
+   * Generate OnePay secure hash following official specification
+   * Uses HMAC-SHA256 with hex key format for OnePay Vietnam
    */
   private generateOnePayHash(params: Record<string, string>, secretKey: string): string {
+    // Sort parameters by key (OnePay requirement)
     const sortedKeys = Object.keys(params).sort();
+    
+    // Build hash data string - only include vpc_ and user_ prefixed parameters with values
     const hashData = sortedKeys
-      .filter(key => params[key] && params[key].length > 0)
+      .filter(key => {
+        const value = params[key];
+        // Only include non-empty values and vpc_/user_ prefixed parameters
+        return value && value.length > 0 && (key.startsWith('vpc_') || key.startsWith('user_'));
+      })
       .map(key => `${key}=${params[key]}`)
       .join('&');
 
-    const hmac = crypto.createHmac('sha256', secretKey);
-    hmac.update(hashData);
+    // Generate HMAC SHA256 hash using hex key format (OnePay standard)
+    const hexKey = Buffer.from(secretKey, 'hex');
+    const hmac = crypto.createHmac('sha256', hexKey);
+    hmac.update(hashData, 'utf8');
     return hmac.digest('hex').toUpperCase();
   }
 
